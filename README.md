@@ -4,56 +4,73 @@
 
 ## 如何使用这篇文章
 
-本文所有代码（包括测试脚本）都是 **TypeScript**。建议你准备一个项目目录，跟着实验一起跑：
+本文所有代码（包括测试脚本）都是 **TypeScript**。本仓库已经把 12 个实验**预先拆成 12 个独立的 mini-project**（`lab-01/` … `lab-12/`），每个都是一个自包含的 Cloudflare Worker 项目——学生只需 clone 下来就能一个一个学。不需要自己跑 `npm create cloudflare`。
 
 ```bash
-# 1. 创建项目
-npm create cloudflare@latest -- do-lab
-# 选 "Hello World" + TypeScript
+# 1. clone 仓库（或直接下载）
+git clone https://github.com/jooooock/do-lab.git do-lab
 cd do-lab
 
-# 2. 安装 tsx（用来直接跑 TS 测试脚本，无需编译）
-npm install -D tsx
+# 2. 一次性安装所有 lab 的依赖（npm workspaces 会自动打通）
+npm install
 
-# 3. 建一个放测试脚本的目录
-mkdir scripts
+# 3. 想学哪个 lab，就 cd 进去
+cd lab-01
+npm run dev               # 终端 A：启动 wrangler dev（监听 :8787）
+npm test                  # 终端 B：运行该 lab 的测试脚本，看现象
 ```
 
-之后每个实验你只需要：
+> **注意**：所有 lab 都默认监听 `localhost:8787`，**同一时间只能跑一个**。学下一个 lab 时先在 A 终端 Ctrl-C 结束当前 dev server。
 
-1. 替换 `src/index.ts` 和 `wrangler.jsonc` 里相应的内容
-2. 另开一个终端运行 `npx wrangler dev`（保持 DO 运行）
-3. 在第一个终端运行对应的 TS 测试脚本：`npx tsx scripts/lab-XX.ts`
+### 每个 lab 的结构
 
-每个实验都标注了【🧪 实验】，包含：
-- **DO 代码**（放 `src/index.ts`）
-- **测试脚本**（放 `scripts/lab-XX.ts`）
-- **预期输出**
-- **现象解读**
+打开任意 `lab-NN/` 目录你会看到：
 
-跑出来和描述一致，你就真正理解了对应的原理。
+```
+lab-05/
+├── README.md              本 lab 做什么、怎么跑、预期输出
+├── package.json           dev / test / deploy / cf-typegen 脚本
+├── tsconfig.json          extends ../tsconfig.base.json
+├── wrangler.jsonc         独立 worker 配置，只绑 1 个 DO 类
+├── src/index.ts           DO 类 + fetch 路由（~80–150 行，完整自包含）
+├── scripts/test.ts        测试脚本
+└── worker-configuration.d.ts   wrangler types 生成
+```
 
-> 💡 **关于 TypeScript 脚本里的 fetch**：Node.js 18+ 原生支持 `fetch`，无需额外依赖。如果你的 Node 版本较低，`npm install node-fetch` 然后改个 import 即可。
+**每个 lab 互相隔离**——打开 `lab-05/src/index.ts` 只会看到 Lab 5 相关的 `Bank` 类和 4 个路由，不会被其他实验的代码干扰。
+
+### 生产环境部署
+
+Lab 6、Lab 11 在本地 dev 看不到完整现象（本地没有跨机 follower 复制和真实负载特性），需要部署到 Cloudflare：
+
+```bash
+cd lab-06
+npm run deploy            # 独立 worker：do-lab-06.<your-subdomain>.workers.dev
+URL=https://do-lab-06.<your-subdomain>.workers.dev npm test
+```
+
+其他 lab 本地就能看到完整现象，不必部署。
+
+> 💡 **关于 TypeScript 脚本里的 fetch**：Node.js 18+ 原生支持 `fetch`，无需额外依赖。
 
 ### 实验一览
 
-| # | 实验 | 验证点 | 脚本 |
-|---|------|-------|------|
-| 1 | 并发压测计数器 | DO 原子性（无锁正确） | `scripts/lab-01.ts` |
-| 2 | 观察请求时间戳序列 | Input Gate 关闭期间请求不交错 | `scripts/lab-02.ts` |
-| 3 | 插入 await fetch | fetch 打开 Gate，出现丢失更新 | `scripts/lab-03.ts` |
-| 4 | 同步 SQL 压测 | 同步 API 天然原子 | `scripts/lab-04.ts` |
-| 5 | 对照：无事务 / await / transactionSync | Coalescing 是崩溃持久化原子性、不是异常回滚；回滚要用 `transactionSync` | `scripts/lab-05.ts` |
-| 6 | 测写/读延迟差 | Output Gate 等待 follower 复制 | `scripts/lab-06.ts` |
-| 7 | 主动崩溃后对比计数 | in-memory 丢失 vs SQLite 持久 | `scripts/lab-07.ts` |
-| 8 | KV vs SQL benchmark | 两种 API 的性能差 | `scripts/lab-08.ts` |
-| 9a | 错误订单处理 | 跨 await fetch 的状态竞态 | `scripts/lab-09a.ts` |
-| 9b | 正确订单处理 | 同步代码段提前写状态 | `scripts/lab-09b.ts` |
-| 10 | blockConcurrencyWhile 对比 | 滥用导致吞吐量锐减 | `scripts/lab-10.ts` |
-| 11 | 单 DO vs 50 分片压测 | scale-out vs scale-up | `scripts/lab-11.ts` |
-| 12 | Saga 模式跨 DO 转账 | 幂等 + 两阶段 + 回滚 | `scripts/lab-12.ts` |
+| # | 目录 | 验证点 |
+|---|------|-------|
+| 1 | `lab-01/` | DO 原子性（无锁 5000 并发 increment） |
+| 2 | `lab-02/` | Input Gate 关闭期间请求不交错 |
+| 3 | `lab-03/` | `await fetch` 打开 Gate → 丢失更新 |
+| 4 | `lab-04/` | 同步 SQL API 天然原子 |
+| 5 | `lab-05/` | Coalescing 是崩溃持久化原子性、不是异常回滚；回滚要用 `transactionSync` |
+| 6 | `lab-06/` | Output Gate 等 follower 复制（**须部署生产**才有真实延迟差） |
+| 7 | `lab-07/` | `this.xxx` 内存丢失 vs SQLite 持久 |
+| 8 | `lab-08/` | KV API vs SQL API 性能对比 |
+| 9 | `lab-09/` | 错误 vs 正确订单处理对照（同 worker 提供 `/buggy` 和 `/correct`） |
+| 10 | `lab-10/` | `blockConcurrencyWhile` 滥用导致吞吐锐减 |
+| 11 | `lab-11/` | 单 DO vs 50 分片压测（**须部署生产**才能看出差距） |
+| 12 | `lab-12/` | Saga 模式跨 DO 转账（幂等 + 两阶段 + 回滚） |
 
-如果时间有限，**强烈推荐跑这三个**：实验 2（直观看到 Gate 作用）、实验 9a+9b（生产事故典型）、实验 5（coalescing 真正的边界）。
+如果时间有限，**强烈推荐跑这三个**：Lab 2（直观看到 Gate 作用）、Lab 9（生产事故典型）、Lab 5（coalescing 真正的边界）。
 
 
 
