@@ -13,14 +13,24 @@
         "Counter"
       ],
       "tag": "v1"
+    },
+    {
+      "new_sqlite_classes": [
+        "LifecycleDemo",
+        "StoragePerfDemo",
+        "OrderProcessor",
+        "Account"
+      ],
+      "tag": "v2"
     }
   ],
   "durable_objects": {
     "bindings": [
-      {
-        "class_name": "Counter",
-        "name": "COUNTER"
-      }
+      { "class_name": "Counter", "name": "COUNTER" },
+      { "class_name": "LifecycleDemo", "name": "LIFECYCLE" },
+      { "class_name": "StoragePerfDemo", "name": "STORAGE_PERF" },
+      { "class_name": "OrderProcessor", "name": "ORDER" },
+      { "class_name": "Account", "name": "ACCOUNT" }
     ]
   },
   "observability": {
