@@ -56,7 +56,7 @@ export class Counter extends DurableObject<Env> {
     // 用 httpbin 的 delay/1 接口，会阻塞 1 秒
     log.push(`[${reqId}] before fetch ${Date.now()}`);
     try {
-      await fetch("https://httpbin.org/delay/3");
+      await fetch("https://httpbin.org/delay/1");
     } catch (e) {
       // 忽略错误
     }
@@ -134,14 +134,28 @@ export class Counter extends DurableObject<Env> {
     );
   }
 
-  // 对照：把两步拆开，中间用 await 强制提交
+  // 对照：把两步拆开，中间用 await（破坏 coalescing 批量）
   async transferWithAwait(amount: number): Promise<void> {
     this.ctx.storage.sql.exec(
       "UPDATE accounts SET balance = balance - ? WHERE id = 'alice'", amount
     );
-    // 一个 await 会强制 coalescing 结束，前面的写会提交
     await this.ctx.storage.get("some-random-key");
     throw new Error("Simulated failure after await!");
+  }
+
+  // ✅ 正确做法：transactionSync 显式事务，callback 抛错 → SQLite 真正 ROLLBACK
+  // 文档原文：If callback() throws an exception, the transaction will be rolled back.
+  async transferWithTxn(amount: number): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        "UPDATE accounts SET balance = balance - ? WHERE id = 'alice'", amount
+      );
+      throw new Error("Simulated failure inside txn!");
+      // 下面这行永远不会执行；即便执行了，抛错后整个 txn 也会回滚
+      this.ctx.storage.sql.exec(
+        "UPDATE accounts SET balance = balance + ? WHERE id = 'bob'", amount
+      );
+    });
   }
 
   // ===== Lab 6: Output Gate 延迟 =====
@@ -573,6 +587,14 @@ export default {
       } catch (e) { /* 忽略 */ }
       const balances = await env.COUNTER.getByName("lab5").getBalances();
       return Response.json({ note: "after transferWithAwait", balances });
+    }
+    if (url.pathname === "/lab5-transfer-txn") {
+      await env.COUNTER.getByName("lab5").setupBank();
+      try {
+        await env.COUNTER.getByName("lab5").transferWithTxn(50);
+      } catch (e) { /* 忽略 */ }
+      const balances = await env.COUNTER.getByName("lab5").getBalances();
+      return Response.json({ note: "after transferWithTxn", balances });
     }
 
     // ===== Lab 6 =====

@@ -43,7 +43,7 @@ mkdir scripts
 | 2 | 观察请求时间戳序列 | Input Gate 关闭期间请求不交错 | `scripts/lab-02.ts` |
 | 3 | 插入 await fetch | fetch 打开 Gate，出现丢失更新 | `scripts/lab-03.ts` |
 | 4 | 同步 SQL 压测 | 同步 API 天然原子 | `scripts/lab-04.ts` |
-| 5 | 中途抛错（对照有/无 await） | Write Coalescing 的原子边界 | `scripts/lab-05.ts` |
+| 5 | 对照：无事务 / await / transactionSync | Coalescing 是崩溃持久化原子性、不是异常回滚；回滚要用 `transactionSync` | `scripts/lab-05.ts` |
 | 6 | 测写/读延迟差 | Output Gate 等待 follower 复制 | `scripts/lab-06.ts` |
 | 7 | 主动崩溃后对比计数 | in-memory 丢失 vs SQLite 持久 | `scripts/lab-07.ts` |
 | 8 | KV vs SQL benchmark | 两种 API 的性能差 | `scripts/lab-08.ts` |
@@ -53,7 +53,7 @@ mkdir scripts
 | 11 | 单 DO vs 50 分片压测 | scale-out vs scale-up | `scripts/lab-11.ts` |
 | 12 | Saga 模式跨 DO 转账 | 幂等 + 两阶段 + 回滚 | `scripts/lab-12.ts` |
 
-如果时间有限，**强烈推荐跑这三个**：实验 2（直观看到 Gate 作用）、实验 9a+9b（生产事故典型）、实验 5（Coalescing 的原子性）。
+如果时间有限，**强烈推荐跑这三个**：实验 2（直观看到 Gate 作用）、实验 9a+9b（生产事故典型）、实验 5（coalescing 真正的边界）。
 
 
 
@@ -827,9 +827,11 @@ npx tsx scripts/lab-04.ts
 
 **推论**：优先使用 SQL API。不仅快，还完全避开了 async/await 带来的心智负担。
 
-### 4.5 Write Coalescing：连续写入自动合并为事务
+### 4.5 Write Coalescing：连续写入被打包提交（⚠️ 不是异常回滚）
 
-看这段转账代码：
+> **⚠️ 纠正**：本章早期版本把"write coalescing"说成了"连续同步写中途抛错会自动回滚"。这是错的，官方文档不支持这种语义。下面这版已按 Cloudflare 官方文档和实测结果订正。
+
+看这段代码：
 
 ```typescript
 async transfer(fromId: string, toId: string, amount: number) {
@@ -841,38 +843,33 @@ async transfer(fromId: string, toId: string, amount: number) {
     "UPDATE accounts SET balance = balance + ? WHERE id = ?",
     amount, toId
   );
-  // 这两个写操作自动合并为一个原子事务！
+  // 中间没有 await —— 这两个写会被 coalesce 成一批一起 flush
 }
 ```
 
-规则：**两个写操作之间如果没有 `await`，它们就会被合并成一个隐式事务**。要么都成功，要么都不生效。
+**Write coalescing 到底保证什么？**
 
-### 🧪 实验 5：证明 Write Coalescing 的原子性
+Cloudflare 官方 blog "Durable Objects: Easy, Fast, Correct" 原文：
 
-我们在两个写之间故意抛错，看第一个写有没有生效：
+> *writes are automatically coalesced. That is, if you perform multiple put() or delete() operations without awaiting them or anything else in between, then the operations are automatically grouped together and stored atomically.* **In the case of a sudden power failure**, *after coming back up, either all of the writes will have been stored, or none of them will.*
+
+关键限定语在 "In case of a **machine failure**"。Coalescing 保证的是：
+
+1. **持久化原子性**：多个连续同步写被合并成一次 flush → follower → R2 的路径，机器崩溃后要么全落盘要么全没；
+2. **性能**：只付一次跨节点复制的延迟。
+
+它**不保证**：JS 里抛个异常就撤销已经执行过的 `sql.exec`。`sql.exec` 是直接对本地 SQLite 下语句，立即生效。
+
+### 🧪 实验 5：实测 coalescing ≠ 异常回滚；要回滚得用 transactionSync
+
+实验做三个对照：
 
 ```typescript
-async setupBank(): Promise<void> {
-  this.ctx.storage.sql.exec(`
-    CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, balance INTEGER)
-  `);
-  this.ctx.storage.sql.exec(`INSERT OR REPLACE INTO accounts VALUES ('alice', 100)`);
-  this.ctx.storage.sql.exec(`INSERT OR REPLACE INTO accounts VALUES ('bob', 100)`);
-}
-
-async getBalances(): Promise<Record<string, number>> {
-  const rows = this.ctx.storage.sql
-    .exec<{ id: string; balance: number }>("SELECT id, balance FROM accounts")
-    .toArray();
-  return Object.fromEntries(rows.map(r => [r.id, r.balance]));
-}
-
-// 🔍 测试：同步代码段中途抛错，前面的写会被回滚吗？
+// ❌ 方案 A：无 await + throw（误解：以为会被 coalescing 回滚）
 async transferWithError(amount: number): Promise<void> {
   this.ctx.storage.sql.exec(
     "UPDATE accounts SET balance = balance - ? WHERE id = 'alice'", amount
   );
-  // 前面这行写完了，但还没 commit。现在抛错：
   throw new Error("Simulated failure!");
   // 下面这行永远不会执行
   this.ctx.storage.sql.exec(
@@ -880,100 +877,34 @@ async transferWithError(amount: number): Promise<void> {
   );
 }
 
-// 对照：把两步拆开，中间用 await 强制提交
+// ❌ 方案 B：中间插 await + throw（用于对照：结果跟 A 一样，证明关键不在 await）
 async transferWithAwait(amount: number): Promise<void> {
   this.ctx.storage.sql.exec(
     "UPDATE accounts SET balance = balance - ? WHERE id = 'alice'", amount
   );
-  // 一个 await 会强制 coalescing 结束，前面的写会提交
   await this.ctx.storage.get("some-random-key");
   throw new Error("Simulated failure after await!");
 }
-```
 
-Worker 入口：
-
-```typescript
-if (url.pathname === "/lab5-setup") {
-  await env.COUNTER.getByName("lab5").setupBank();
-  const balances = await env.COUNTER.getByName("lab5").getBalances();
-  return Response.json(balances);
-}
-
-if (url.pathname === "/lab5-transfer-error") {
-  try {
-    await env.COUNTER.getByName("lab5").transferWithError(50);
-  } catch (e) {
-    // 忽略
-  }
-  const balances = await env.COUNTER.getByName("lab5").getBalances();
-  return Response.json({ note: "after transferWithError", balances });
-}
-
-if (url.pathname === "/lab5-transfer-await") {
-  // 先重置
-  await env.COUNTER.getByName("lab5").setupBank();
-  try {
-    await env.COUNTER.getByName("lab5").transferWithAwait(50);
-  } catch (e) {
-    // 忽略
-  }
-  const balances = await env.COUNTER.getByName("lab5").getBalances();
-  return Response.json({ note: "after transferWithAwait", balances });
+// ✅ 方案 C：显式 transactionSync —— 这才是真正会回滚的 API
+// sqlite-storage-api 文档原文："If callback() throws an exception,
+// the transaction will be rolled back."
+async transferWithTxn(amount: number): Promise<void> {
+  this.ctx.storage.transactionSync(() => {
+    this.ctx.storage.sql.exec(
+      "UPDATE accounts SET balance = balance - ? WHERE id = 'alice'", amount
+    );
+    throw new Error("Simulated failure inside txn!");
+    this.ctx.storage.sql.exec(
+      "UPDATE accounts SET balance = balance + ? WHERE id = 'bob'", amount
+    );
+  });
 }
 ```
 
-**运行**：
+对应的三个 worker 路由 `/lab5-transfer-error`、`/lab5-transfer-await`、`/lab5-transfer-txn` 结构相同：各自调用方法、吞掉异常、返回 `getBalances()`。完整代码见 [src/index.ts](src/index.ts)。
 
-新建 `scripts/lab-05.ts`：
-
-```typescript
-// scripts/lab-05.ts
-// 运行: npx tsx scripts/lab-05.ts
-
-const BASE_URL = process.env.URL ?? "http://localhost:8787";
-
-async function main() {
-  console.log("=== 实验 5: Write Coalescing 的原子性 ===\n");
-
-  // 1. 初始化账户
-  console.log("步骤 1: 初始化 (alice=100, bob=100)");
-  let res = await fetch(`${BASE_URL}/lab5-setup`);
-  console.log("  结果:", await res.json());
-
-  // 2. 触发中间抛错（无 await）
-  console.log("\n步骤 2: 转账 50，中途抛错（中间无 await，触发 coalescing）");
-  res = await fetch(`${BASE_URL}/lab5-transfer-error`);
-  const r1 = await res.json() as any;
-  console.log("  结果:", r1);
-
-  if (r1.balances.alice === 100 && r1.balances.bob === 100) {
-    console.log("  ✅ 前一个 UPDATE 被回滚，账户状态一致（证明 coalescing 生效）");
-  } else {
-    console.log("  ❌ 账户状态不一致！");
-  }
-
-  // 3. 重置
-  await fetch(`${BASE_URL}/lab5-setup`);
-
-  // 4. 触发中间抛错（有 await 破坏 coalescing）
-  console.log("\n步骤 3: 转账 50，中途有 await 再抛错（破坏 coalescing）");
-  res = await fetch(`${BASE_URL}/lab5-transfer-await`);
-  const r2 = await res.json() as any;
-  console.log("  结果:", r2);
-
-  if (r2.balances.alice === 50 && r2.balances.bob === 100) {
-    console.log("  ⚠️ alice 被扣了 50 但 bob 没收到 —— 钱凭空消失！");
-    console.log("     这证明一旦有 await，第一个 UPDATE 独立提交，后面的错误无法回滚。");
-  }
-
-  console.log("\n=== 结论 ===");
-  console.log("连续的同步 SQL 写是原子的（write coalescing）。");
-  console.log("一旦中间插入 await，coalescing 被打破，失去原子保证。");
-}
-
-main().catch(console.error);
-```
+测试脚本见 [scripts/lab-05.ts](scripts/lab-05.ts)，运行：
 
 ```bash
 npx tsx scripts/lab-05.ts
@@ -982,21 +913,28 @@ npx tsx scripts/lab-05.ts
 **预期输出**：
 
 ```
-1. {"alice":100,"bob":100}
-
-2. {"note":"after transferWithError","alice":100,"bob":100}
-   ← Alice 的扣款被回滚了！因为从 UPDATE 到 throw 之间没有 await
-
-3. {"note":"after transferWithAwait","alice":50,"bob":100}
-   ← Alice 的扣款已经提交了，bob 没收到钱 —— 数据不一致！
+步骤 1: 初始化 (alice=100, bob=100)
+步骤 2: ❌ 无事务 + throw     → alice=50, bob=100  （UPDATE 没有回滚）
+步骤 3: ❌ 有 await + throw   → alice=50, bob=100  （跟步骤 2 一样）
+步骤 4: ✅ transactionSync + throw → alice=100, bob=100  （真正 ROLLBACK）
 ```
 
 **🔍 你看到了什么？**
 
-- `transferWithError`（无 await）—— **Coalescing 生效**，前面的 UPDATE 未提交，抛错后自动撤销，账户保持一致
-- `transferWithAwait`（有 await）—— `await` 打断了 coalescing，第一个 UPDATE 独立提交，错误后无法回滚，**钱不见了 50 块**
+- 步骤 2：UPDATE 已经落到本地 SQLite，`throw` 不触发任何回滚。**"连续同步写"不等于"事务"。**
+- 步骤 3：多了个 await 也是同样结果，说明 **"有没有 await" 不是决定因素**——真正的分界是"有没有显式事务"。
+- 步骤 4：`ctx.storage.transactionSync(callback)` 用 SQLite 原生事务包裹；callback 抛错 → SQLite 执行 `ROLLBACK`；账本恢复原状。
 
-**结论**：连续的同步写操作是天然的原子事务。一旦你在中间插 `await`，就失去了这个保护。这就是为什么推荐用 SQL API 而不是异步 KV API。
+**结论**：
+
+| 需求 | 用什么 |
+|---|---|
+| 批量写的**崩溃原子性** + 性能（少付一次 follower 复制） | 隐式：连续同步 `sql.exec`，中间不插 await |
+| **异常发生时回滚已执行的写**（真正意义的事务） | 显式：`ctx.storage.transactionSync(() => { ... })`，callback 必须同步 |
+
+官方文档 `sqlite-storage-api` 对 `transactionSync` 的定义：
+
+> Invokes `callback()` wrapped in a transaction, and returns its result. **If `callback()` throws an exception, the transaction will be rolled back.** The callback must complete synchronously, that is, it should not be declared `async` nor otherwise return a Promise. Only synchronous storage operations can be part of the transaction.
 
 ### 4.6 Output Gates：写确认前不让响应出门
 
@@ -1144,7 +1082,7 @@ Running 20 rounds each...
 |------|---------|------------|
 | **单线程** | 多 CPU 并行导致的竞态 | 不需要内存锁 |
 | **Input Gate** | async/await 交错导致的竞态 | storage await 期间不被打断 |
-| **Write Coalescing** | 部分写入导致的不一致 | 连续同步写 = 原子事务 |
+| **Write Coalescing** | 崩溃时的部分持久化 | 连续同步写打包 flush，machine failure 时要么全落盘要么全丢（想要异常回滚须显式 `transactionSync`） |
 | **Output Gate** | 写未持久化就响应 | "成功"响应即持久 |
 
 **一句话：DO 把你从并发编程的大部分心智负担中解放出来。** 你依然要理解哪里会 await 外部 I/O（gate 会打开），但不需要锁、事务隔离级别、mutex、semaphore 这些传统武器。
@@ -1181,7 +1119,7 @@ Running 20 rounds each...
 
 **3. 休眠（Eviction）**
 
-对象空闲一段时间后（默认 10 秒 ~ 几分钟，动态决定）：
+对象空闲一段时间后被从内存中踢出（官方文档只说 *"for a short period"*、*"not evicted from memory"*，**没有承诺具体的秒数，不要把业务逻辑建立在某个时长的假设上**）：
 - 类实例被销毁 —— **所有 `this.xxx` 属性丢失！**
 - SQLite 数据库关闭（但数据在磁盘+R2 中仍然安全）
 - 从内存中释放，不再计费 duration
@@ -1664,7 +1602,7 @@ async function main() {
 
   console.log("\n=== 为什么 SQL 快这么多？===");
   console.log("1. SQL 是同步的，没有 Promise 开销");
-  console.log("2. 连续的 SQL 写被 write coalescing 合并为一个事务，只付一次 follower 复制延迟");
+  console.log("2. 连续的 SQL 写被 write coalescing 打包成一次 flush，只付一次 follower 复制延迟");
   console.log("3. KV 的每个 await put 都是独立的 output gate 等待");
 }
 
@@ -1695,7 +1633,7 @@ SQL 读 100 条: 9ms  ← 快 9.1 倍
 
 **🔍 你看到了什么？**
 
-- **SQL 写入比 KV 写入快约 8 倍** —— 因为 SQL 同步、所有 100 次 INSERT 被 write coalescing 合并为一个事务，只付一次 follower 复制延迟；KV 每次 `put` 都是独立 Promise，每次都要触发一次 gate/output 处理
+- **SQL 写入比 KV 写入快约 8 倍** —— 因为 SQL 同步、所有 100 次 INSERT 被 write coalescing 打包成一次 flush，只付一次 follower 复制延迟；KV 每次 `await put` 都是独立 Promise，每次都要触发一次 gate/output 处理
 - **SQL 读取比 KV 读取快约 10 倍** —— 同步 API 没有 Promise 开销
 
 **结论**：能用 SQL API 就用 SQL API。即便只是简单键值对，用一张两列表 + SQL 反而更快。
@@ -1933,7 +1871,7 @@ export class ChatRoom extends DurableObject<Env> {
     // 从 WebSocket 恢复连接状态
     const state = ws.deserializeAttachment() as ConnectionState;
 
-    // 以下两个同步写自动 coalesce 成一个事务
+    // 以下两个同步写被 coalesce 成一次 flush（崩溃时要么全成要么全败）
     this.ctx.storage.sql.exec(
       "INSERT INTO messages (username, content, created_at) VALUES (?, ?, ?)",
       state.username, payload.text, Date.now()
@@ -2063,9 +2001,13 @@ function send() {
 
 在 hibernation 模式下：
 
-1. 客户端连上来，DO 处理完初始逻辑后进入休眠（类实例销毁、内存释放）；
-2. 有消息到达时，runtime 自动唤醒 DO，调用 `webSocketMessage()`；
+1. 客户端连上来、初始逻辑跑完、对象空闲一段时间后，runtime 把它踢出内存（类实例销毁、`this.xxx` 全部丢失），但边缘节点保留着 WebSocket 连接；
+2. 有消息到达时，runtime **重新 `new` 一个实例**——**constructor 会再跑一遍**——然后调用 `webSocketMessage()`；
 3. 处理完继续休眠。
+
+> 官方文档 [WebSockets → How hibernation works](https://developers.cloudflare.com/durable-objects/best-practices/websockets/#how-hibernation-works) 原文：*"When an event arrives, the Durable Object is re-initialized and its `constructor` runs."* 并特别提醒 *"Minimize work in the constructor when using hibernation."*——因为每次被唤醒都要付这笔开销。
+
+> 同样地，要保留跨休眠的连接状态，用 `ws.serializeAttachment()` / `ws.deserializeAttachment()`，别依赖 `this.xxx`。
 
 **实测：一个 10000 人在线、平均每分钟 1 条消息的聊天室，hibernation 能让成本降低 95%+。**
 
@@ -2125,15 +2067,13 @@ t=10: 把 t=0 到 t=10 的变更打包成一个 R2 对象上传
 
 这就是 **Output Gate 的后盾**：**DO 不会告诉客户端"成功"，直到数据安全落地。**
 
-怎么做？**每次 commit 时，变更会同步复制到全球 5 个 follower 节点**（在不同的物理数据中心）。只要至少 3 个 follower 确认收到，SRS 就认为"已持久化"，Output Gate 放行响应。
+怎么做？**每次 commit 时，变更会被同步复制到一组 follower 节点**（分布在不同物理数据中心）。SRS 会等到**足够数量的 follower 确认收到**（即 quorum 达成），才认为这次写"已持久化"，Output Gate 才放行响应。
 
 ```
 主 DO 所在节点   →  commit 变更
-     ├──→ Follower 1 (US-East)  ✓
-     ├──→ Follower 2 (EU-West)  ✓
-     ├──→ Follower 3 (AP-South) ✓  ← 3 个确认就可以放行
-     ├──→ Follower 4 (US-West)  ...
-     └──→ Follower 5 (EU-North) ...
+     ├──→ Follower A (不同数据中心)  ✓
+     ├──→ Follower B (不同数据中心)  ✓
+     └──→ Follower C ...  ← quorum 达成才放行
 
      ↓
 等到下一次 R2 批次上传成功，通知 followers 可以丢弃自己的副本
@@ -2141,7 +2081,7 @@ t=10: 把 t=0 到 t=10 的变更打包成一个 R2 对象上传
 
 如果主节点挂了，任何 follower 会在超时后自己把数据上传到 R2，保证不丢。
 
-**要同时丢数据，需要 4 个分布在 3 个不同数据中心的机器同时挂掉。** 地球上发生这事的概率比……嗯，反正很低。
+> **注**：官方文档/blog 没有公开具体的 follower 个数和 quorum 阈值（过去不同写作里引用过不同数字），这里刻意不写死。要同时丢数据，需要 quorum 所覆盖的多个不同数据中心的机器**同时**挂掉——这个概率极低。
 
 ### 8.4 为什么 Point-in-Time Recovery 是"免费"的
 
@@ -2151,11 +2091,11 @@ t=10: 把 t=0 到 t=10 的变更打包成一个 R2 对象上传
 
 ### 8.5 对开发的启示
 
-现在你回看实验 6 的输出（write ~60ms, read ~10ms），就能理解那 50ms 差值是什么——**等 3 个 follower 复制确认**。
+现在你回看实验 6 的输出（write ~60ms, read ~10ms），就能理解那 50ms 差值是什么——**等 quorum 个 follower 复制确认**。
 
 这带来几条开发原则：
 
-1. **写入的"真正成本"**：不是"写到本地 SSD 就完事"，而是要等 3 个远程 follower 确认。所以 write coalescing 非常重要——一个同步代码段里写 10 次，只付一次 follower 复制的延迟；
+1. **写入的"真正成本"**：不是"写到本地 SSD 就完事"，而是要等多个远程 follower 确认 quorum。所以 write coalescing 非常重要——一个同步代码段里写 10 次，只付一次 follower 复制的延迟；
 2. **读取通常是本地**：主节点的本地 SSD 就是权威数据，不需要去 R2 或 follower 查；
 3. **对象迁移时的冷启动**：DO 迁移到新机器时，需要从 R2 下载快照+日志重建 SQLite。数据越大越慢，所以**控制单个 DO 的大小**很重要。
 
@@ -2594,17 +2534,21 @@ async callApiWithBlock(payload: any) {
 1. **Constructor 里的初始化**（schema 创建、状态恢复）
 2. **确信 callback 很快（< 几毫秒）且不能容忍并发的关键操作**
 
-**对于跨 await 的原子性需求，考虑 `storage.transaction()`**：
+**对于"异常发生时回滚"的需求，用 `ctx.storage.transactionSync()`**：
 
 ```typescript
-// SQLite-backed DO 也支持 transaction API
-await this.ctx.storage.transaction(async (txn) => {
-  const value = (await txn.get<number>("count")) ?? 0;
-  await txn.put("count", value + 1);
+// SQLite-backed DO 专用的显式事务 API。
+// 官方文档："If callback() throws an exception, the transaction will be rolled back."
+this.ctx.storage.transactionSync(() => {
+  this.ctx.storage.sql.exec("UPDATE accounts SET balance = balance - 100 WHERE id = 'alice'");
+  this.ctx.storage.sql.exec("UPDATE accounts SET balance = balance + 100 WHERE id = 'bob'");
+  // 任意一行抛错，整个事务 ROLLBACK
 });
 ```
 
-Transaction 在存储层保证原子性，且不会阻塞不相关的并发请求。
+约束：callback 必须是**同步的**，不能 `async`、不能 `await`。只能包含同步 storage 操作（`sql.exec` 这种）。
+
+> 另有一个异步版 `ctx.storage.transaction(async txn => ...)`，但官方文档已经注明 *"Explicit transactions are no longer necessary. Any series of write operations with no intervening await will automatically be submitted atomically"*——那是 KV-backed 时代的遗留 API，SQLite-backed DO 要显式事务请用 `transactionSync`。
 
 ### 9.3 陷阱 3：单个 DO 的吞吐量硬上限
 
@@ -2994,10 +2938,10 @@ npx tsx scripts/lab-12.ts
 
 **关键点**：
 - 每个子操作幂等（用 `txId` 去重）
-- 每个 DO 内部原子（同步代码段 + write coalescing）
-- 失败时主动回滚而不是祈祷一致性
+- 每个 DO 内部的"扣余额 + 写 pending_txs"被 Input Gate 保护成不可打断的同步段；要防止方法中途抛错导致半成品，把敏感写改包进 `ctx.storage.transactionSync(() => { ... })` 即可
+- 失败时主动补偿回滚而不是祈祷一致性
 
-**简化方案**：如果两个实体总是一起改（比如同一家商户的账户和余额），直接放同一个 DO 里用本地 SQL 事务。
+**简化方案**：如果两个实体总是一起改（比如同一家商户的账户和余额），直接放同一个 DO 里用 `transactionSync` 做本地事务。
 
 ### 9.5 其他重要陷阱（速览）
 
@@ -3337,7 +3281,7 @@ DO 的做法是反其道而行之：**让状态成为云原生的一等公民**�
 2. **对每个 `await`**：
     - 如果是 storage 操作（`ctx.storage.*`）—— ✅ 安全，gate 关着
     - 如果是 fetch 或其他外部 I/O —— ⚠️ gate 打开，**之前要完成的状态检查必须已经写入 SQLite**（参考实验 9）
-3. **写操作连续摆放、中间不插 await** —— ✅ 自动 coalesce 成事务（参考实验 5）
+3. **写操作连续摆放、中间不插 await** —— ✅ 被 coalesce 打包 flush（崩溃时全成或全败，*不是*异常回滚）；要抛错即回滚请用 `ctx.storage.transactionSync(() => ...)`（参考实验 5）
 4. **响应返回前的所有 storage 写入** —— ✅ Output gate 保证落地才发响应
 5. **`this.xxx` 类属性** —— ⚠️ 只能当缓存，关键数据必须落 SQLite（参考实验 7）
 
