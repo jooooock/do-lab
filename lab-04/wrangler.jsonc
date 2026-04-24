@@ -1,0 +1,17 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "do-lab-04",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-24",
+  "compatibility_flags": ["nodejs_compat"],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["SqlCounter"] }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "class_name": "SqlCounter", "name": "COUNTER" }
+    ]
+  },
+  "observability": { "enabled": true },
+  "upload_source_maps": true
+}

@@ -1,0 +1,10 @@
+{
+  "name": "lab-07",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "tsx scripts/test.ts",
+    "cf-typegen": "wrangler types"
+  }
+}
